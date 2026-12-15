@@ -1,0 +1,314 @@
+#!/usr/bin/python3 -I
+"""card-sync: verify and consolidate camera SD cards into the local shoot folders.
+
+Usage
+  card-sync                  check only: report what is on the card and where it is
+  card-sync --consolidate    also copy shots that are missing locally into their shoot folder
+  card-sync --assign 2026-12-20=handle --consolidate
+                             put shots from a date with no shoot folder under models/<handle>
+  card-sync --exclude _GO_1234.CR3 [--note "flash test"]
+                             mark a card file as intentionally not kept
+  card-sync --format         erase the card (exFAT, same name) once everything is verified
+
+Matching follows the method worked out by hand: exact MD5 first; then a same-size,
+same-second pair whose decoded pixels are identical (sips -> TIFF -> cmp) counts as
+the same shot. A shot is only safe when its local copy is also in the Lightroom
+catalogue that sits in the model's folder (models/<handle>/*.lrcat).
+"""
+import argparse, calendar, datetime as dt, glob, hashlib, os, shutil, sqlite3, subprocess, sys, tempfile
+
+HOME = os.path.expanduser("~")
+MODELS = os.environ.get("CARD_SYNC_MODELS", os.path.join(HOME, "Pictures/models"))
+STATE = os.environ.get("CARD_SYNC_STATE", os.path.join(HOME, ".config/card-sync"))
+CACHE_DB = os.path.join(STATE, "hashcache.sqlite")
+EXCLUDED = os.path.join(STATE, "excluded.tsv")
+PHOTO_EXT = {".cr3", ".cr2", ".jpg", ".jpeg", ".heif", ".hif"}
+VIDEO_EXT = {".mp4", ".mov", ".crm"}
+TIME_SLACK = 3          # seconds between card mtime and local mtime for a near-match
+ASSIGN_GAP = 45 * 60    # a missing shot joins the nearest shoot within this many seconds
+
+
+def log(msg=""):
+    print(msg, flush=True)
+
+
+# ---------- hashing with a cache keyed on path, size and mtime ----------
+class Hasher:
+    def __init__(self):
+        os.makedirs(STATE, exist_ok=True)
+        self.db = sqlite3.connect(CACHE_DB)
+        self.db.execute("create table if not exists h(path text primary key, size int, mtime int, md5 text)")
+
+    def md5(self, path, cache=True):
+        st = os.stat(path)
+        key = (path, st.st_size, int(st.st_mtime))
+        if cache:
+            row = self.db.execute("select md5 from h where path=? and size=? and mtime=?", key).fetchone()
+            if row:
+                return row[0]
+        h = hashlib.md5()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(4 << 20), b""):
+                h.update(chunk)
+        d = h.hexdigest()
+        if cache:
+            self.db.execute("insert or replace into h values(?,?,?,?)", (*key, d))
+            self.db.commit()
+        return d
+
+
+def same_pixels(a, b):
+    with tempfile.TemporaryDirectory() as t:
+        ta, tb = os.path.join(t, "a.tif"), os.path.join(t, "b.tif")
+        for src, dst in ((a, ta), (b, tb)):
+            r = subprocess.run(["sips", "-s", "format", "tiff", src, "--out", dst], capture_output=True)
+            if r.returncode or not os.path.exists(dst):
+                return False
+        return subprocess.run(["cmp", "-s", ta, tb]).returncode == 0
+
+
+# ---------- card discovery ----------
+def find_cards():
+    cards = []
+    for v in sorted(glob.glob("/Volumes/*")):
+        if os.path.isdir(os.path.join(v, "DCIM")) and not os.path.realpath(v) == "/":
+            cards.append(v)
+    return cards
+
+
+def card_files(card):
+    photos, videos = [], []
+    for root, dirs, files in os.walk(os.path.join(card, "DCIM")):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for n in files:
+            if n.startswith("."):
+                continue
+            ext = os.path.splitext(n)[1].lower()
+            p = os.path.join(root, n)
+            if ext in PHOTO_EXT:
+                photos.append(p)
+            elif ext in VIDEO_EXT:
+                videos.append(p)
+    return sorted(photos), sorted(videos)
+
+
+# ---------- local shoot folders ----------
+def day_folders(day):
+    month = calendar.month_name[day.month]
+    out = []
+    for d in {str(day.day), f"{day.day:02d}"}:
+        out += glob.glob(os.path.join(MODELS, "*", str(day.year), month, d))
+    return sorted(p for p in out if os.path.isdir(p))
+
+
+def handle_of(folder):
+    return os.path.relpath(folder, MODELS).split(os.sep)[0]
+
+
+def local_files(folder):
+    return sorted(os.path.join(folder, n) for n in os.listdir(folder)
+                  if os.path.splitext(n)[1].lower() in PHOTO_EXT | VIDEO_EXT and not n.startswith("."))
+
+
+# ---------- Lightroom catalogue check ----------
+def catalogue_index(handle):
+    """Return {catalogue path: set of absolute file paths it references}."""
+    out = {}
+    for cat in glob.glob(os.path.join(MODELS, handle, "*.lrcat")):
+        rows = None
+        for uri in (f"file:{cat}?mode=ro", f"file:{cat}?mode=ro&immutable=1"):
+            try:
+                con = sqlite3.connect(uri, uri=True)
+                rows = con.execute(
+                    "select rf.absolutePath||fo.pathFromRoot||f.baseName||'.'||f.extension "
+                    "from AgLibraryFile f join AgLibraryFolder fo on f.folder=fo.id_local "
+                    "join AgLibraryRootFolder rf on fo.rootFolder=rf.id_local").fetchall()
+                con.close()
+                break
+            except sqlite3.Error:
+                continue
+        out[cat] = {os.path.normcase(r[0]) for r in rows or []}
+    return out
+
+
+# ---------- exclusions ----------
+def load_excluded():
+    ex = {}
+    if os.path.exists(EXCLUDED):
+        for line in open(EXCLUDED):
+            parts = line.rstrip("\n").split("\t")
+            if parts and len(parts[0]) == 32:
+                ex[parts[0]] = parts[1:]
+    return ex
+
+
+def add_exclusion(md5, name, note):
+    os.makedirs(STATE, exist_ok=True)
+    with open(EXCLUDED, "a") as f:
+        f.write(f"{md5}\t{name}\t{dt.date.today()}\t{note}\n")
+
+
+# ---------- main ----------
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--card", help="card volume (default: the one mounted volume with DCIM)")
+    ap.add_argument("--consolidate", action="store_true", help="copy missing shots into their shoot folders")
+    ap.add_argument("--assign", action="append", default=[], metavar="YYYY-MM-DD=HANDLE",
+                    help="shoot folder for a date that has none yet")
+    ap.add_argument("--exclude", action="append", default=[], metavar="FILENAME",
+                    help="card file to leave out on purpose")
+    ap.add_argument("--note", default="", help="reason recorded with --exclude")
+    ap.add_argument("--format", action="store_true", help="erase the card if everything is verified")
+    a = ap.parse_args()
+
+    cards = [a.card] if a.card else find_cards()
+    if len(cards) != 1:
+        sys.exit(f"Expected one camera card, found {len(cards)}: {cards}. Use --card /Volumes/NAME.")
+    card = cards[0]
+    hasher = Hasher()
+    photos, videos = card_files(card)
+    log(f"Card {card}: {len(photos)} photos, {len(videos)} videos")
+
+    if a.exclude:
+        for name in a.exclude:
+            hits = [p for p in photos + videos if os.path.basename(p) == name]
+            if not hits:
+                sys.exit(f"{name} is not on the card")
+            add_exclusion(hasher.md5(hits[0], cache=False), name, a.note)
+            log(f"Excluded {name}")
+    excluded = load_excluded()
+    assign = {}
+    for s in a.assign:
+        d, _, h = s.partition("=")
+        assign[dt.date.fromisoformat(d)] = h
+
+    # Card files grouped by day (camera clock = file mtime).
+    by_day = {}
+    for p in photos + videos:
+        by_day.setdefault(dt.datetime.fromtimestamp(os.stat(p).st_mtime).date(), []).append(p)
+
+    status = {}         # card path -> ("ok"|"excluded"|"missing"|"copied"|"video", local path or None)
+    for day in sorted(by_day):
+        folders = day_folders(day)
+        local = [f for fo in folders for f in local_files(fo)]
+        log(f"\n{day}: {len(by_day[day])} on card; local folders: "
+            + (", ".join(os.path.relpath(f, MODELS) for f in folders) or "none"))
+        loc_by_md5 = {}
+        for f in local:
+            loc_by_md5.setdefault(hasher.md5(f), f)
+        unmatched_local = set(local) - set(loc_by_md5.values())
+        used = set()
+        pending = []
+        for p in by_day[day]:
+            m = hasher.md5(p, cache=False)
+            if m in loc_by_md5:
+                status[p] = ("ok", loc_by_md5[m]); used.add(loc_by_md5[m])
+            elif m in excluded:
+                status[p] = ("excluded", None)
+            else:
+                pending.append(p)
+        spare = [f for f in local if f not in used]
+        for p in pending:
+            st = os.stat(p)
+            match = None
+            for f in spare:
+                sf = os.stat(f)
+                if sf.st_size == st.st_size and abs(sf.st_mtime - st.st_mtime) <= TIME_SLACK and same_pixels(p, f):
+                    match = f
+                    break
+            if match:
+                spare.remove(match)
+                status[p] = ("ok", match)
+            elif os.path.splitext(p)[1].lower() in VIDEO_EXT:
+                status[p] = ("video", None)
+            else:
+                status[p] = ("missing", None)
+
+        missing = [p for p in by_day[day] if status[p][0] == "missing"]
+        if not missing:
+            continue
+        # Pick a destination per missing shot: the shoot folder with the nearest shot in time.
+        stamps = [(os.stat(f).st_mtime, os.path.dirname(f)) for f in local]
+        for p in missing:
+            t = os.stat(p).st_mtime
+            near = min(stamps, key=lambda s: abs(s[0] - t)) if stamps else None
+            dest = near[1] if near and abs(near[0] - t) <= ASSIGN_GAP else None
+            if dest is None and day in assign:
+                dest = os.path.join(MODELS, assign[day], str(day.year), calendar.month_name[day.month], str(day.day))
+            if dest is None:
+                log(f"  MISSING {os.path.basename(p)} {dt.datetime.fromtimestamp(t):%H:%M:%S}: no shoot folder "
+                    f"within {ASSIGN_GAP // 60} min; use --assign {day}=HANDLE or --exclude")
+                continue
+            target = os.path.join(dest, os.path.basename(p))
+            if not a.consolidate:
+                log(f"  MISSING {os.path.basename(p)} {dt.datetime.fromtimestamp(t):%H:%M:%S} -> would copy to "
+                    f"{os.path.relpath(dest, MODELS)}")
+                continue
+            if os.path.exists(target):
+                log(f"  CLASH {target} exists with different content; not copied")
+                continue
+            os.makedirs(dest, exist_ok=True)
+            shutil.copy2(p, target)
+            if hasher.md5(target, cache=False) != hasher.md5(p, cache=False):
+                os.remove(target)
+                log(f"  COPY FAILED verification for {os.path.basename(p)}")
+                continue
+            status[p] = ("copied", target)
+            log(f"  copied {os.path.basename(p)} -> {os.path.relpath(dest, MODELS)}")
+
+    # Catalogue check for every local copy.
+    held = [v[1] for v in status.values() if v[0] in ("ok", "copied")]
+    not_catalogued = {}
+    for handle in sorted({handle_of(f) for f in held}):
+        idx = catalogue_index(handle)
+        files = [f for f in held if handle_of(f) == handle]
+        if not idx:
+            not_catalogued.setdefault(("(no catalogue)", handle), []).extend(files)
+            continue
+        allpaths = set().union(*idx.values())
+        for f in files:
+            if os.path.normcase(f) not in allpaths:
+                not_catalogued.setdefault((next(iter(idx)), os.path.dirname(f)), []).append(f)
+
+    # Summary.
+    counts = {}
+    for s, _ in status.values():
+        counts[s] = counts.get(s, 0) + 1
+    log("\nSummary: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+    problems = 0
+    for p, (s, _) in sorted(status.items()):
+        if s == "video":
+            problems += 1
+            log(f"  VIDEO not handled: {os.path.basename(p)} (copy it yourself, or --exclude it)")
+        elif s == "missing":
+            problems += 1
+    for (cat, folder), files in sorted(not_catalogued.items()):
+        problems += len(files)
+        log(f"  NOT IN CATALOGUE: {len(files)} file(s) in {folder}\n"
+            f"    -> open {cat} in Lightroom, select that folder, Library > Synchronize Folder")
+    if counts.get("missing") and not a.consolidate:
+        log("  Run again with --consolidate to copy the missing shots.")
+
+    if problems:
+        log(f"\nNOT SAFE TO FORMAT: {problems} item(s) above need attention.")
+        sys.exit(1)
+    log("\nSAFE TO FORMAT: every card file is in a local shoot folder and its catalogue, or excluded on purpose.")
+
+    if a.format:
+        info = subprocess.run(["diskutil", "info", card], capture_output=True, text=True).stdout
+        node = next((l.split(":", 1)[1].strip() for l in info.splitlines() if "Device Node" in l), "")
+        fs = next((l.split(":", 1)[1].strip() for l in info.splitlines() if "File System Personality" in l), "")
+        removable = "Removable Media:           Removable" in info or "Secure Digital" in info
+        name = os.path.basename(card)
+        if not node or not removable:
+            sys.exit(f"Refusing to format {card}: not recognised as a removable card.")
+        log(f"\nAbout to ERASE {card} ({node}, {fs}). Every file on it will be deleted.")
+        if input(f"Type the volume name ({name}) to confirm: ").strip() != name:
+            sys.exit("Not confirmed; card left as it is.")
+        subprocess.run(["diskutil", "eraseVolume", "ExFAT", name, node], check=True)
+        subprocess.run(["diskutil", "eject", node.rstrip("0123456789").rstrip("s") or node])
+        log("Card erased and ejected. Formatting it once more in the camera is still worthwhile.")
+
+
+if __name__ == "__main__":
+    main()
